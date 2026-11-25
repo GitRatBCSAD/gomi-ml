@@ -2,7 +2,8 @@
 """
 Extract Lizard structural complexity metrics for every ApacheJIT commit.
 
-Processes both apachejit_train_with_messages.csv and apachejit_test_small.csv.
+Processes the local gomi-datasets/jit/apachejit/apachejit_{train,test}_commits.csv
+(the same commits the training notebook loads).
 For each commit:
   1. Clones the project repo (full bare, no filter)
   2. Batch-indexes all commit hashes via git cat-file --batch-check
@@ -26,7 +27,6 @@ Usage:
 """
 
 import csv
-import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -53,11 +53,10 @@ except ImportError:
 DATASET_DIR = Path(__file__).parent.parent / "dataset"
 CLONE_DIR   = DATASET_DIR / ".clones" / "apache"
 
-HF_DATASET_REPO = "GitRatBCSAD/gomi-datasets"
-
+APACHE_DIR = Path(__file__).resolve().parents[2] / "gomi-datasets" / "jit" / "apachejit"
 INPUT_FILES = {
-    "train": "jit/apachejit/apachejit_train_with_messages.csv",
-    "test":  "jit/apachejit/apachejit_test_small.csv",
+    "train": APACHE_DIR / "apachejit_train_commits.csv",
+    "test":  APACHE_DIR / "apachejit_test_commits.csv",
 }
 OUTPUT_FILES = {
     "train": DATASET_DIR / "apachejit_train_lizard.csv",
@@ -76,27 +75,6 @@ CODE_EXTENSIONS = {
 }
 
 BATCH_TIMEOUT = 120
-
-
-# ── HF token ──────────────────────────────────────────────────────────────────
-
-def get_hf_token():
-    token = os.environ.get("HF_TOKEN")
-    if token:
-        return token
-    env_path = Path(__file__).parent.parent / ".env"
-    if env_path.exists():
-        for line in env_path.read_text().splitlines():
-            if line.startswith("HF_TOKEN="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
-    try:
-        from huggingface_hub import HfFolder
-        cached = HfFolder.get_token()
-        if cached:
-            return cached
-    except Exception:
-        pass
-    return None
 
 
 # ── Git helpers ────────────────────────────────────────────────────────────────
@@ -233,8 +211,7 @@ def process_one_commit(args):
         return idx, empty, "no_code"
 
     contents = get_files_content_batch(repo, commit_id, code_files)
-    per_file  = [run_lizard(fp, c) for fp, c in contents.items()]
-    per_file  = [m for m in per_file if m]
+    per_file  = [{**m, "file_path": fp} for fp, c in contents.items() if (m := run_lizard(fp, c))]
 
     if not per_file:
         return idx, {**empty, "file_count": len(code_files)}, "no_funcs"
@@ -247,6 +224,7 @@ def process_one_commit(args):
         "func_count": sum(m["func_count"] for m in per_file),
         "avg_params": round(sum(m["avg_params"] for m in per_file) / n, 4),
         "file_count": n,
+        "_files":     per_file,
     }, "ok"
 
 
@@ -278,6 +256,15 @@ def process_split(split: str, rows: list, hash_index: dict, workers: int) -> Pat
             results[idx] = row
             counts[status] = counts.get(status, 0) + 1
 
+    # Per-file Lizard values (one row per commit x changed file): the notebook's file-level complexity.
+    files_path = out_path.with_name(out_path.stem + "_files.csv")
+    with open(files_path, "w", newline="", encoding="utf-8") as fout:
+        writer = csv.DictWriter(fout, fieldnames=["commit_hash", "file_path", "avg_ccn", "avg_nloc"])
+        writer.writeheader()
+        writer.writerows({"commit_hash": r["commit_id"], "file_path": m["file_path"],
+                          "avg_ccn": round(m["avg_ccn"], 4), "avg_nloc": round(m["avg_nloc"], 4)}
+                         for r in results for m in r.pop("_files", []))
+
     with open(out_path, "w", newline="", encoding="utf-8") as fout:
         writer = csv.DictWriter(fout, fieldnames=fields)
         writer.writeheader()
@@ -287,7 +274,7 @@ def process_split(split: str, rows: list, hash_index: dict, workers: int) -> Pat
     print(f"  [{split}] {counts['ok']}/{total} analyzed  |  "
           f"no_repo={counts['no_repo']}  no_code={counts['no_code']}  "
           f"no_funcs={counts['no_funcs']}  errors={counts['error']}")
-    print(f"  → {out_path}")
+    print(f"  → {out_path}\n  → {files_path}")
     return out_path
 
 
@@ -312,13 +299,6 @@ def parse_args():
 def main():
     verify_only, workers, split_only = parse_args()
 
-    token = get_hf_token()
-    if not token:
-        print("ERROR: No HF token. Fix: export HF_TOKEN=... OR huggingface-cli login")
-        sys.exit(1)
-
-    from huggingface_hub import hf_hub_download
-
     CLONE_DIR.mkdir(parents=True, exist_ok=True)
 
     splits = [split_only] if split_only else list(INPUT_FILES.keys())
@@ -327,11 +307,11 @@ def main():
     all_rows   = {}
     all_projs  = set()
     for split in splits:
-        print(f"\nLoading {split} CSV from HF...")
-        path = hf_hub_download(HF_DATASET_REPO, INPUT_FILES[split],
-                               repo_type="dataset", token=token)
-        with open(path, newline="", encoding="utf-8") as f:
+        print(f"\nLoading {INPUT_FILES[split]}...")
+        with open(INPUT_FILES[split], newline="", encoding="utf-8") as f:
             rows = list(csv.DictReader(f))
+        for r in rows:  # local _commits.csv names the hash column commit_hash
+            r.setdefault("commit_id", r.get("commit_hash", ""))
         for r in rows:
             all_projs.add(r.get("project", "").strip())
         all_rows[split] = rows
@@ -374,9 +354,7 @@ def main():
     for f in out_files:
         print(f"  {f}")
     print()
-    print("Next steps:")
-    print("  1. Upload apachejit_*_lizard.csv to HuggingFace dataset repo.")
-    print("  2. Update notebook cells 14 + 15 to load and join Lizard data.")
+    print("Next step: upload apachejit_*_lizard_files.csv to jit/apachejit/ on the Hub.")
 
 
 if __name__ == "__main__":

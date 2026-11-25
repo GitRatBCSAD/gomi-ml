@@ -355,7 +355,7 @@ def process_one_commit(args):
     for fp, content in contents.items():
         m = run_lizard(fp, content)
         if m:
-            per_file.append(m)
+            per_file.append({**m, "file_path": fp})
 
     if not per_file:
         return idx, {**empty, "file_count": len(code_files)}, "no_funcs"
@@ -368,6 +368,7 @@ def process_one_commit(args):
         "func_count": sum(m["func_count"] for m in per_file),
         "avg_params": round(sum(m["avg_params"] for m in per_file) / n, 4),
         "file_count": n,
+        "_files":     per_file,
     }
     return idx, row, "ok"
 
@@ -403,6 +404,15 @@ def process_project(project: str, hash_index: dict,
             results[idx] = row
             counts[status] = counts.get(status, 0) + 1
 
+    # Per-file Lizard values (one row per commit x changed file): the notebook's file-level complexity.
+    files_path = out_path.with_name(out_path.stem + "_files.csv")
+    with open(files_path, "w", newline="", encoding="utf-8") as fout:
+        writer = csv.DictWriter(fout, fieldnames=["commit_hash", "file_path", "avg_ccn", "avg_nloc"])
+        writer.writeheader()
+        writer.writerows({"commit_hash": r["commit_hash"], "file_path": m["file_path"],
+                          "avg_ccn": round(m["avg_ccn"], 4), "avg_nloc": round(m["avg_nloc"], 4)}
+                         for r in results for m in r.pop("_files", []))
+
     with open(out_path, "w", newline="", encoding="utf-8") as fout:
         writer = csv.DictWriter(fout, fieldnames=fields)
         writer.writeheader()
@@ -411,7 +421,7 @@ def process_project(project: str, hash_index: dict,
     print(f"  [{project}] {counts['ok']}/{total} analyzed  |  "
           f"no_repo={counts['no_repo']}  no_code={counts['no_code']}  "
           f"no_funcs={counts['no_funcs']}  errors={counts['error']}")
-    print(f"  → {out_path}")
+    print(f"  → {out_path}\n  → {files_path}")
     return out_path
 
 

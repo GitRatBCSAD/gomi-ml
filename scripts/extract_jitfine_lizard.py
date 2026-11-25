@@ -190,7 +190,7 @@ def process_one_commit(args):
         return empty, "no_code"
 
     contents = get_files_content_batch(repo, commit_hash, code_files)
-    per_file = [m for m in (run_lizard(fp, c) for fp, c in contents.items()) if m]
+    per_file = [{**m, "file_path": fp} for fp, c in contents.items() if (m := run_lizard(fp, c))]
 
     if not per_file:
         return {**empty, "file_count": len(code_files)}, "no_funcs"
@@ -203,11 +203,20 @@ def process_one_commit(args):
         "func_count": sum(m["func_count"] for m in per_file),
         "avg_params": round(sum(m["avg_params"] for m in per_file) / n, 4),
         "file_count": n,
+        "_files":     per_file,
     }, "ok"
 
 
 FIELDS = ["commit_id", "project", "avg_ccn", "avg_nloc",
           "func_count", "avg_params", "file_count", "buggy"]
+# Per-file Lizard values (one row per commit x changed file): the notebook's file-level complexity.
+FILE_FIELDS = ["commit_hash", "file_path", "avg_ccn", "avg_nloc"]
+
+
+def file_rows(row):
+    return [{"commit_hash": row["commit_id"], "file_path": m["file_path"],
+             "avg_ccn": round(m["avg_ccn"], 4), "avg_nloc": round(m["avg_nloc"], 4)}
+            for m in row.pop("_files", [])]
 
 
 def process_project(project: str, workers: int, verify_only: bool) -> Path | None:
@@ -235,8 +244,9 @@ def process_project(project: str, workers: int, verify_only: bool) -> Path | Non
         return None
 
     out_path = DATASET_DIR / f"jitfine_{project}_lizard.csv"
+    files_path = out_path.with_name(out_path.stem + "_files.csv")
     done_ids = set()
-    if out_path.exists():
+    if out_path.exists() and files_path.exists():  # a run without per-file rows starts over
         with open(out_path, newline="", encoding="utf-8") as f:
             done_ids = {r["commit_id"] for r in csv.DictReader(f)}
         if done_ids:
@@ -251,10 +261,13 @@ def process_project(project: str, workers: int, verify_only: bool) -> Path | Non
     counts = {"ok": 0, "no_code": 0, "no_funcs": 0, "error": 0}
 
     write_mode = "a" if done_ids else "w"
-    with open(out_path, write_mode, newline="", encoding="utf-8") as fout:
+    with open(out_path, write_mode, newline="", encoding="utf-8") as fout, \
+         open(files_path, write_mode, newline="", encoding="utf-8") as ffout:
         writer = csv.DictWriter(fout, fieldnames=FIELDS)
+        files_writer = csv.DictWriter(ffout, fieldnames=FILE_FIELDS)
         if write_mode == "w":
             writer.writeheader()
+            files_writer.writeheader()
 
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futures = {ex.submit(process_one_commit, item): item for item in work}
@@ -267,14 +280,16 @@ def process_project(project: str, workers: int, verify_only: bool) -> Path | Non
                            "buggy": buggy, "avg_ccn": "", "avg_nloc": "",
                            "func_count": 0, "avg_params": "", "file_count": 0}
                     status = "error"
+                files_writer.writerows(file_rows(row))
                 writer.writerow(row)
+                ffout.flush()
                 fout.flush()
                 counts[status] = counts.get(status, 0) + 1
 
     total = len(todo)
     print(f"  [{project}] {counts['ok']}/{total} analyzed this run  |  "
           f"no_code={counts['no_code']}  no_funcs={counts['no_funcs']}  errors={counts['error']}")
-    print(f"  -> {out_path}")
+    print(f"  -> {out_path}\n  -> {files_path}")
     return out_path
 
 
@@ -313,14 +328,7 @@ def main():
     for f in out_files:
         print(f"  {f}")
     print()
-    print("Next steps:")
-    print("  1. Upload jitfine_*_recovered.csv + jitfine_*_lizard.csv to HuggingFace dataset repo.")
-    print("  2. Add a notebook cell (modeled on cell 19/20 ApacheJIT loader) that:")
-    print("     - loads jitfine_{project}_recovered.csv + jitfine_{project}_lizard.csv")
-    print("     - joins them by commit_hash / commit_id")
-    print("     - runs classify_batch() on message for sentiment_score")
-    print("     - percentile-ranks entrophy/ndev/age/avg_ccn/avg_nloc per project")
-    print("     - appends to the training pool alongside DeepJIT + ApacheJIT + geocabral")
+    print("Next step: upload jitfine_*_lizard_files.csv to jit/jitfine/ on the Hub.")
 
 
 if __name__ == "__main__":
